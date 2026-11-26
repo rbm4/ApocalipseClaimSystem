@@ -11,6 +11,9 @@ The `42.19` export persistence factory selects native files or PostgreSQL throug
 ApocalisebrPack. Its tables, migration, cache policy, and recovery behavior are
 documented in the [database export guide](.docs/features/database-export.md).
 
+Other mods can assign a newly spawned vehicle to an offline owner through the
+[server-side force-claim API](.docs/features/force-vehicle-claim.md).
+
 ### Multi-Language Support
 The system supports multiple languages with automatic detection:
 - **English (EN)** - Full UI and sandbox translations

@@ -3,6 +3,8 @@
     Server-side authoritative command processing
     Validates all requests, enforces ownership, manages modData
 ]] 
+if not isServer() then return end
+
 require "VehicleClaim_Shared"
 require "VehicleClaim_DatabaseFactory"
 
@@ -292,21 +294,23 @@ end
 --- @param x number
 --- @param y number
 --- @param vehicleName string Vehicle model/script name
---- @param allowedPlayers table|nil Optional allowed players table
-local function addToGlobalRegistry(vehicleHash, ownerSteamID, ownerName, x, y, vehicleName, allowedPlayers)
+--- @return table registryEntry
+local function addToGlobalRegistry(vehicleHash, ownerSteamID, ownerName, x, y, vehicleName)
     local registry = getGlobalRegistry()
-    registry[vehicleHash] = {
+    local timestamp = VehicleClaim.getCurrentTimestamp()
+    local entry = {
         vehicleHash = vehicleHash,
         ownerSteamID = ownerSteamID,
         ownerName = ownerName,
         x = x,
         y = y,
         vehicleName = vehicleName or "Unknown Vehicle",
-        claimTime = VehicleClaim.getCurrentTimestamp(),
-        lastSeen = VehicleClaim.getCurrentTimestamp(),
-        allowedPlayers = allowedPlayers or {}
+        claimTime = timestamp,
+        lastSeen = timestamp,
+        allowedPlayers = {}
     }
-    ModData.transmit(VehicleClaim.GLOBAL_REGISTRY_KEY)
+    registry[vehicleHash] = entry
+    return entry
 end
 
 local function getRegistryClaimForVehicle(vehicle)
@@ -540,48 +544,77 @@ end
 -- ModData Management
 -----------------------------------------------------------
 
---- Initialize claim data on a vehicle (writes to both ModData and registry)
---- Initialize registry claim data and project it to the vehicle ModData mirror
-    -- The registry is authoritative; ModData is synchronized for client display.
---- @param vehicle IsoVehicle
---- @param ownerSteamID string
+--- Create the authoritative registry entry and its vehicle ModData mirror.
+--- @param vehicle BaseVehicle
+--- @param ownerSteamID string|number
 --- @param ownerName string
+--- @param vehicleHash string|nil Known server hash, if available
 --- @return table|nil claimData, string|nil vehicleHash
-local function initializeClaimData(vehicle, ownerSteamID, ownerName)
-    local modData = vehicle:getModData()
-
-    -- Get or create vehicle hash
-    local vehicleHash = VehicleClaim.getOrCreateVehicleHash(vehicle)
+local function initializeClaimData(vehicle, ownerSteamID, ownerName, vehicleHash)
+    vehicleHash = vehicleHash or VehicleClaim.getOrCreateVehicleHash(vehicle)
     if not vehicleHash then
         VehicleClaim.log("ERROR: Could not get/create vehicle hash")
         return nil, nil
     end
-    cacheVehicle(vehicle)
-
-    -- Get vehicle name/model
     local vehicleName = VehicleClaim.getVehicleName(vehicle)
-
-    -- Create claim data
-    local claimData = {
-        [VehicleClaim.OWNER_KEY] = ownerSteamID,
-        [VehicleClaim.OWNER_NAME_KEY] = ownerName,
-        [VehicleClaim.VEHICLE_NAME_KEY] = vehicleName,
-        [VehicleClaim.ALLOWED_PLAYERS_KEY] = {},
-        [VehicleClaim.CLAIM_TIME_KEY] = VehicleClaim.getCurrentTimestamp(),
-        [VehicleClaim.LAST_SEEN_KEY] = VehicleClaim.getCurrentTimestamp(),
-        [VehicleClaim.VEHICLE_HASH_KEY] = vehicleHash
-    }
-
-    -- Write to ModData (source of truth for access checks)
+    local entry = addToGlobalRegistry(vehicleHash, ownerSteamID, ownerName, vehicle:getX(), vehicle:getY(), vehicleName)
+    local claimData = buildClaimDataFromRegistry(entry, vehicleHash)
+    local modData = vehicle:getModData()
+    modData[VehicleClaim.VEHICLE_HASH_KEY] = vehicleHash
     modData[VehicleClaim.MODDATA_KEY] = claimData
+    cacheVehicle(vehicle)
+    ModData.transmit(VehicleClaim.GLOBAL_REGISTRY_KEY)
     broadcastVehicleModData(vehicle, vehicleHash)
 
-    -- Also add to global registry (for tracking when vehicle is unloaded)
-    addToGlobalRegistry(vehicleHash, ownerSteamID, ownerName, vehicle:getX(), vehicle:getY(), vehicleName)
-    syncVehicleClaimFromRegistry(vehicle)
-
-    -- Return claimData and hash so caller can send response
     return claimData, vehicleHash
+end
+
+--- Claim a spawned vehicle from another mod's server Lua, bypassing player limits.
+--- @param vehicle BaseVehicle
+--- @param ownerID string|number SteamID64 or the existing ClaimSystem owner identity
+--- @param ownerName string In-game username
+--- @return string|nil vehicleHash
+--- @return string|nil reason
+function VehicleClaimServer.forceClaimVehicle(vehicle, ownerID, ownerName)
+    if not isServer() then
+        return nil, "serverOnly"
+    end
+    if not instanceof(vehicle, "BaseVehicle") or not vehicle:getSquare() then
+        return nil, VehicleClaim.ERR_VEHICLE_NOT_LOADED
+    end
+    if type(ownerName) ~= "string" or not ownerName:match("%S") then
+        return nil, "invalidOwner"
+    end
+
+    if getSteamModeActive() then
+        -- Kahlua converts the Java long returned by IsoPlayer:getSteamID() to a number.
+        if type(ownerID) == "string" and #ownerID == 17 and ownerID:match("^%d+$") then
+            ownerID = tonumber(ownerID)
+        end
+        if type(ownerID) ~= "number" or ownerID < 1e16 or ownerID >= 1e17 or ownerID ~= math.floor(ownerID) then
+            return nil, "invalidOwner"
+        end
+    elseif type(ownerID) ~= "string" or not ownerID:match("%S") then
+        return nil, "invalidOwner"
+    end
+
+    local existingClaim, vehicleHash = getRegistryClaimForVehicle(vehicle)
+    if existingClaim then
+        if existingClaim.ownerSteamID ~= ownerID then
+            return nil, VehicleClaim.ERR_ALREADY_CLAIMED
+        end
+        syncVehicleClaimFromRegistry(vehicle)
+    else
+        local _, initializedHash = initializeClaimData(vehicle, ownerID, ownerName, vehicleHash)
+        if not initializedHash then
+            return nil, VehicleClaim.ERR_INIT_FAILED
+        end
+        vehicleHash = initializedHash
+    end
+
+    VehicleClaim.trySaveVehicleToTable(vehicle)
+    VehicleClaim.updateCarDatabase(vehicle)
+    return vehicleHash
 end
 
 --- Clear claim data from a vehicle (removes from both ModData and registry)
@@ -1164,7 +1197,7 @@ local function handleConsolidateClaims(player, args)
     VehicleClaim.log("Manual consolidation completed: " .. count .. " claims")
 end
 
---- Handle client request to update last seen (triggered when owned vehicle loads on client)
+--- Handle client requests to update last seen on vehicle load or entry.
 --- @param player IsoPlayer
 --- @param args table { vehicleHash, steamID }
 local function handleUpdateLastSeen(player, args)
@@ -1550,7 +1583,6 @@ end
 Events.OnSpawnVehicleStart.Add(VehicleClaimServer.onVehicleCreated)
 
 -- Vehicle entry hook
-local originalOnEnterVehicle = Events.OnEnterVehicle
 if Events.OnEnterVehicle then
     Events.OnEnterVehicle.Add(function(player)
         local vehicle = player:getVehicle()

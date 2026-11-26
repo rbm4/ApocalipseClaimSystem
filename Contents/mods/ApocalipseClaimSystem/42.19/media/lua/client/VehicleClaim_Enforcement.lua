@@ -740,8 +740,18 @@ local function initializeHooks()
 end
 
 -----------------------------------------------------------
--- Vehicle Load: Update Last Seen for Owned Vehicles
+-- Update Last Seen on Vehicle Load or Entry
 -----------------------------------------------------------
+
+local function requestLastSeenUpdate(player, vehicle, steamID)
+    local vehicleHash = VehicleClaim.getVehicleHash(vehicle)
+    if not vehicleHash then return end
+
+    sendClientCommand(player, VehicleClaim.COMMAND_MODULE, VehicleClaim.CMD_UPDATE_LAST_SEEN, {
+        vehicleHash = vehicleHash,
+        steamID = steamID
+    })
+end
 
 --- When a vehicle loads into the client's world (OnSpawnVehicleStart),
 --- check if the local player owns it and notify the server to update lastSeen.
@@ -762,14 +772,19 @@ function VehicleClaimEnforcement.onVehicleLoad(vehicle)
     -- Only update if this player is the owner
     if claimData[VehicleClaim.OWNER_KEY] ~= steamID then return end
 
-    local vehicleHash = VehicleClaim.getVehicleHash(vehicle)
-    if not vehicleHash then return end
+    requestLastSeenUpdate(player, vehicle, steamID)
+end
 
-    -- Notify server to update last seen
-    sendClientCommand(player, VehicleClaim.COMMAND_MODULE, VehicleClaim.CMD_UPDATE_LAST_SEEN, {
-        vehicleHash = vehicleHash,
-        steamID = steamID
-    })
+local function onEnterVehicle(player)
+    if not isClient() or not player or not player:isLocalPlayer() then return end
+
+    local vehicle = player:getVehicle()
+    if not VehicleClaim.getClaimData(vehicle) then return end
+
+    local steamID = VehicleClaim.getPlayerSteamID(player)
+    if VehicleClaim.hasAccess(vehicle, steamID) then
+        requestLastSeenUpdate(player, vehicle, steamID)
+    end
 end
 
 -----------------------------------------------------------
@@ -778,6 +793,7 @@ end
 
 -- Register vehicle load hook for last seen updates (covers trailers)
 Events.OnSpawnVehicleStart.Add(VehicleClaimEnforcement.onVehicleLoad)
+Events.OnEnterVehicle.Add(onEnterVehicle)
 
 -- Register context menu blocking
 Events.OnFillWorldObjectContextMenu.Add(onFillWorldObjectContextMenu)
